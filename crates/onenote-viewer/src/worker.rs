@@ -7,7 +7,7 @@ use onenote_core::{
 use onenote_index::{IndexProfile, IndexUpdate, SearchHit, SearchIndex, SearchQuery};
 use onenote_render::{PageScene, SceneBuilder, SceneOptions};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 pub(crate) enum SourceCommand {
@@ -109,7 +109,57 @@ pub(crate) enum AttachmentPurpose {
     Save,
 }
 
-pub(crate) fn start_source_worker(events: mpsc::Sender<Event>) -> mpsc::Sender<SourceCommand> {
+/// Sending half of the worker-to-UI event channel.
+///
+/// The UI used to poll the receiver every 30 ms for the whole session, waking
+/// the CPU about 33 times a second even when idle. Each send now also asks the
+/// UI to drain the channel, so the main loop sleeps until there is work.
+/// Wake-ups are coalesced: only the first event after a drain triggers one,
+/// so a burst of progress events costs a single main-loop wake-up.
+#[derive(Clone)]
+pub(crate) struct EventSender {
+    sender: mpsc::Sender<Event>,
+    wake: Arc<EventWake>,
+}
+
+struct EventWake {
+    /// Set by the first send after a drain; cleared by `acknowledge`.
+    pending: AtomicBool,
+    /// Schedules a drain on the UI thread. Called from worker threads.
+    notify: Box<dyn Fn() + Send + Sync>,
+}
+
+impl EventSender {
+    /// Create the channel. `notify` must schedule a drain on the UI thread
+    /// without running it inline (for example with `glib::idle_add_once`).
+    pub(crate) fn channel(
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, mpsc::Receiver<Event>) {
+        let (sender, receiver) = mpsc::channel();
+        let wake = Arc::new(EventWake {
+            pending: AtomicBool::new(false),
+            notify: Box::new(notify),
+        });
+        (Self { sender, wake }, receiver)
+    }
+
+    /// Queue `event` and wake the UI if no drain is already scheduled.
+    pub(crate) fn send(&self, event: Event) -> Result<(), mpsc::SendError<Event>> {
+        self.sender.send(event)?;
+        if !self.wake.pending.swap(true, Ordering::AcqRel) {
+            (self.wake.notify)();
+        }
+        Ok(())
+    }
+
+    /// Called by the UI immediately before draining. Events sent after this
+    /// point schedule another drain, so none can be left unprocessed.
+    pub(crate) fn acknowledge(&self) {
+        self.wake.pending.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn start_source_worker(events: EventSender) -> mpsc::Sender<SourceCommand> {
     let (commands, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(command) = receiver.recv() {
@@ -170,7 +220,7 @@ fn load_source_event(
     operation_id: Option<u64>,
     control: &BackupLoadControl,
     root_manifest: RootManifestPolicy,
-    events: &mpsc::Sender<Event>,
+    events: &EventSender,
 ) -> Option<Event> {
     let mut published_source = source.clone();
     let result = match source {
@@ -251,7 +301,7 @@ fn load_source_event(
 
 pub(crate) fn start_index_worker(
     index_path: PathBuf,
-    events: mpsc::Sender<Event>,
+    events: EventSender,
 ) -> mpsc::Sender<IndexCommand> {
     let (commands, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -303,7 +353,7 @@ pub(crate) fn search(
     index_path: PathBuf,
     generation: u64,
     query: SearchQuery,
-    events: mpsc::Sender<Event>,
+    events: EventSender,
 ) {
     std::thread::spawn(move || {
         let result = SearchIndex::open(index_path)
@@ -317,7 +367,7 @@ pub(crate) fn build_scene(
     generation: u64,
     page: onenote_core::Page,
     cancel: Arc<AtomicBool>,
-    events: mpsc::Sender<Event>,
+    events: EventSender,
 ) {
     std::thread::spawn(move || {
         let result = SceneBuilder::with_options(SceneOptions {
@@ -337,7 +387,7 @@ pub(crate) fn extract(
     package: PathBuf,
     destination: PathBuf,
     cancel: Arc<AtomicBool>,
-    events: mpsc::Sender<Event>,
+    events: EventSender,
 ) {
     std::thread::spawn(move || {
         let progress_events = events.clone();
@@ -363,7 +413,7 @@ pub(crate) fn copy_attachment(
     operation_id: u64,
     purpose: AttachmentPurpose,
     request: crate::attachment::CopyRequest,
-    events: mpsc::Sender<Event>,
+    events: EventSender,
 ) {
     std::thread::spawn(move || {
         let progress_events = events.clone();
@@ -399,10 +449,31 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn event_wake_ups_are_coalesced_until_acknowledged() {
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let (events, receiver) = EventSender::channel(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let scene = || Event::Scene {
+            generation: 0,
+            result: Err("test".to_owned()),
+        };
+        for _ in 0..5 {
+            events.send(scene()).expect("send");
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        events.acknowledge();
+        assert_eq!(receiver.try_iter().count(), 5);
+        events.send(scene()).expect("send after drain");
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn source_loading_is_not_blocked_by_index_maintenance() {
         let temporary = tempfile::tempdir().expect("temporary directory");
         let index_path = temporary.path().join("index.sqlite");
-        let (events, receiver) = mpsc::channel();
+        let (events, receiver) = EventSender::channel(|| {});
         let index_commands = start_index_worker(index_path, events.clone());
         let source_commands = start_source_worker(events);
         let (entered_sender, entered_receiver) = mpsc::channel();
@@ -455,7 +526,7 @@ mod tests {
         std::fs::write(temporary.path().join("Open Notebook.onetoc2"), b"invalid")
             .expect("manifest");
         std::fs::write(temporary.path().join("Section.one"), b"invalid").expect("section");
-        let (events, receiver) = mpsc::channel();
+        let (events, receiver) = EventSender::channel(|| {});
         let commands = start_source_worker(events);
         commands
             .send(SourceCommand::Load {

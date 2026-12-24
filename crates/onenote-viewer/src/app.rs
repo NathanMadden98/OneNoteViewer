@@ -758,8 +758,10 @@ struct Viewer {
     source_commands: mpsc::Sender<SourceCommand>,
     index_commands: mpsc::Sender<IndexCommand>,
     index_activity: RefCell<IndexActivity>,
-    events: mpsc::Sender<Event>,
+    events: worker::EventSender,
     receiver: RefCell<mpsc::Receiver<Event>>,
+    /// Key of this viewer's hook in `EVENT_DRAINS`.
+    event_drain_id: u64,
     search_timer: RefCell<Option<glib::SourceId>>,
     page_find_timer: RefCell<Option<glib::SourceId>>,
     page_find_state: RefCell<PageFindState>,
@@ -1187,7 +1189,15 @@ impl Viewer {
             .child(&root)
             .build();
 
-        let (event_sender, event_receiver) = mpsc::channel();
+        // Each viewer gets an id so worker wake-ups reach the right drain
+        // hook; GTK tests create several viewers on one thread.
+        let drain_id = NEXT_EVENT_DRAIN_ID.get();
+        NEXT_EVENT_DRAIN_ID.set(drain_id + 1);
+        let (event_sender, event_receiver) = worker::EventSender::channel(move || {
+            // Deferred, never inline: a send from the UI thread must not
+            // re-enter event handling.
+            glib::idle_add_once(move || run_event_drain(drain_id));
+        });
         let source_commands = worker::start_source_worker(event_sender.clone());
         let index_commands = worker::start_index_worker(index_path.clone(), event_sender.clone());
         let viewer = Rc::new(Self {
@@ -1253,6 +1263,7 @@ impl Viewer {
             index_commands,
             index_activity: RefCell::default(),
             events: event_sender,
+            event_drain_id: drain_id,
             receiver: RefCell::new(event_receiver),
             search_timer: RefCell::default(),
             page_find_timer: RefCell::default(),
@@ -2153,24 +2164,68 @@ impl Viewer {
         );
     }
 
+    /// Process worker events when workers send them, instead of polling.
+    ///
+    /// Registers this viewer's drain hook, drains anything sent before the
+    /// hook existed, and sets up the progress pulse, which the old 30 ms poll
+    /// also drove.
     fn poll_events(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(30), move || {
-            let Some(viewer) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let events: Vec<_> = viewer.receiver.borrow().try_iter().collect();
-            for event in events {
-                viewer.handle_event(event);
-            }
-            if viewer.operation_activity.reveals_child()
-                && viewer.foreground_operation.borrow().is_some()
-                && viewer.operation_pulsing.get()
-            {
-                viewer.operation_progress.pulse();
-            }
-            glib::ControlFlow::Continue
+        EVENT_DRAINS.with_borrow_mut(|drains| {
+            drains.insert(
+                self.event_drain_id,
+                Rc::new(move || {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.drain_events();
+                    }
+                }),
+            );
         });
+        self.drain_events();
+        self.connect_progress_pulse();
+    }
+
+    fn drain_events(self: &Rc<Self>) {
+        self.events.acknowledge();
+        let events: Vec<_> = self.receiver.borrow().try_iter().collect();
+        for event in events {
+            self.handle_event(event);
+        }
+    }
+
+    /// Animate the indeterminate progress bar only while the operation panel
+    /// is shown. The timer starts when the panel is revealed and stops itself
+    /// once it is hidden, so an idle window has no timer at all.
+    fn connect_progress_pulse(self: &Rc<Self>) {
+        let running = Rc::new(Cell::new(false));
+        let weak = Rc::downgrade(self);
+        self.operation_activity
+            .connect_reveal_child_notify(move |revealer| {
+                if !revealer.reveals_child() {
+                    return;
+                }
+                if running.replace(true) {
+                    return;
+                }
+                let weak = weak.clone();
+                let running = Rc::clone(&running);
+                glib::timeout_add_local(PROGRESS_PULSE_INTERVAL, move || {
+                    let Some(viewer) = weak.upgrade() else {
+                        running.set(false);
+                        return glib::ControlFlow::Break;
+                    };
+                    if !viewer.operation_activity.reveals_child() {
+                        running.set(false);
+                        return glib::ControlFlow::Break;
+                    }
+                    if viewer.foreground_operation.borrow().is_some()
+                        && viewer.operation_pulsing.get()
+                    {
+                        viewer.operation_progress.pulse();
+                    }
+                    glib::ControlFlow::Continue
+                });
+            });
     }
     fn handle_event(self: &Rc<Self>, event: Event) {
         match event {
@@ -5635,6 +5690,25 @@ fn install_resources(theme: ThemePreference) -> gtk::CssProvider {
 
 fn gdk_display() -> gtk::gdk::Display {
     gtk::gdk::Display::default().expect("GTK display")
+}
+
+/// Progress bar pulse rate while an indeterminate operation is shown. Same as
+/// the former event poll interval, so the animation looks unchanged.
+const PROGRESS_PULSE_INTERVAL: Duration = Duration::from_millis(30);
+
+thread_local! {
+    /// Event drain hooks by viewer id. GTK runs on one thread, so the hooks
+    /// can hold `Rc` viewers; worker threads only ever pass an id across.
+    static EVENT_DRAINS: RefCell<BTreeMap<u64, Rc<dyn Fn()>>> = RefCell::default();
+    static NEXT_EVENT_DRAIN_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Drain one viewer's events. Clones the hook out first so the map is not
+/// borrowed while event handlers run.
+fn run_event_drain(id: u64) {
+    if let Some(drain) = EVENT_DRAINS.with_borrow(|drains| drains.get(&id).cloned()) {
+        drain();
+    }
 }
 
 /// Quiet period before a changed page selection becomes the primary selection.
