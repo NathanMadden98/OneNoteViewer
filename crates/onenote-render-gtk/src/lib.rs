@@ -10,6 +10,7 @@ mod resolved_layout;
 mod selection;
 mod text;
 mod view;
+mod worker_pool;
 
 pub use canvas::{normalize_zoom, PageCanvas, DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM};
 pub use find::{find_text_ranges, FindMatch, FindOptions, FindTextRange};

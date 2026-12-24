@@ -3,6 +3,7 @@ use crate::math_cache::{self, MathKey, MathSize, TypstMathBackend};
 use crate::resolved_layout::ResolvedLayout;
 use crate::selection::{ReadingOrder, TextPosition, TextSelection};
 use crate::text;
+use crate::worker_pool::Generation;
 use crate::{FindMatch, FindOptions, FindTextRange};
 use gtk::gdk;
 use gtk::glib;
@@ -17,6 +18,7 @@ use onenote_render::{
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -57,10 +59,11 @@ struct FindHighlights {
 
 mod imp {
     use super::{
-        gdk, glib, ActionHandler, Arc, Cell, FindHighlights, HashMap, HashSet, ImageDecodeFailure,
-        MathKey, MathLayoutBackend, OnceLock, PageScene, Rc, ReadingOrder, RefCell, ResolvedLayout,
-        ResourceId, ResourceStore, SceneNodeId, TextSelection, TypstMathBackend, CANVAS_MARGIN,
-        DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM, SELECTION_DRAG_THRESHOLD,
+        gdk, glib, ActionHandler, Arc, AtomicU64, Cell, FindHighlights, HashMap, HashSet,
+        ImageDecodeFailure, MathKey, MathLayoutBackend, OnceLock, PageScene, Rc, ReadingOrder,
+        RefCell, ResolvedLayout, ResourceId, ResourceStore, SceneNodeId, TextSelection,
+        TypstMathBackend, CANVAS_MARGIN, DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM,
+        SELECTION_DRAG_THRESHOLD,
     };
     use gtk::prelude::*;
     use gtk::subclass::prelude::ObjectSubclassIsExt;
@@ -81,13 +84,17 @@ mod imp {
         pub(super) pending: RefCell<HashSet<ResourceId>>,
         pub(super) failed: RefCell<HashMap<ResourceId, ImageDecodeFailure>>,
         pub(super) texture_bytes: Cell<usize>,
-        pub(super) texture_generation: Cell<u64>,
+        /// Shared with queued background jobs, which skip themselves once
+        /// this changes (see `worker_pool::Generation`).
+        pub(super) texture_generation: Arc<AtomicU64>,
         pub(super) math_textures: RefCell<HashMap<MathKey, CachedMathTexture>>,
         pub(super) math_pending: RefCell<HashSet<MathKey>>,
         pub(super) math_errors: RefCell<HashMap<MathKey, String>>,
         pub(super) math_texture_bytes: Cell<usize>,
         pub(super) math_backend: RefCell<Arc<dyn MathLayoutBackend>>,
-        pub(super) math_generation: Cell<u64>,
+        /// Shared with queued background jobs, which skip themselves once
+        /// this changes (see `worker_pool::Generation`).
+        pub(super) math_generation: Arc<AtomicU64>,
         pub(super) find_highlights: RefCell<FindHighlights>,
         /// Current selection anchors. `Some` with equal anchors is a caret:
         /// it remembers where a later Shift+click extends from, but selects
@@ -131,13 +138,13 @@ mod imp {
                 pending: RefCell::default(),
                 failed: RefCell::default(),
                 texture_bytes: Cell::default(),
-                texture_generation: Cell::default(),
+                texture_generation: Arc::default(),
                 math_textures: RefCell::default(),
                 math_pending: RefCell::default(),
                 math_errors: RefCell::default(),
                 math_texture_bytes: Cell::default(),
                 math_backend: RefCell::new(Arc::new(TypstMathBackend::new())),
-                math_generation: Cell::default(),
+                math_generation: Arc::default(),
                 find_highlights: RefCell::default(),
                 selection: Cell::default(),
                 reading_order: RefCell::default(),
@@ -396,14 +403,12 @@ impl PageCanvas {
         imp.pending.borrow_mut().clear();
         imp.failed.borrow_mut().clear();
         imp.texture_bytes.set(0);
-        imp.texture_generation
-            .set(imp.texture_generation.get().wrapping_add(1));
+        imp.texture_generation.fetch_add(1, Ordering::Relaxed);
         imp.math_textures.borrow_mut().clear();
         imp.math_pending.borrow_mut().clear();
         imp.math_errors.borrow_mut().clear();
         imp.math_texture_bytes.set(0);
-        imp.math_generation
-            .set(imp.math_generation.get().wrapping_add(1));
+        imp.math_generation.fetch_add(1, Ordering::Relaxed);
         // Anchors index the previous scene's text nodes and would point at
         // unrelated text on a new page, so a scene change always clears them.
         self.set_selection(None);
@@ -563,7 +568,7 @@ impl PageCanvas {
         self.imp().texture_bytes.set(0);
         self.imp()
             .texture_generation
-            .set(self.imp().texture_generation.get().wrapping_add(1));
+            .fetch_add(1, Ordering::Relaxed);
         self.queue_draw();
     }
 
@@ -577,9 +582,7 @@ impl PageCanvas {
             self.imp().math_pending.borrow_mut().clear();
             self.imp().math_errors.borrow_mut().clear();
             self.imp().math_texture_bytes.set(0);
-            self.imp()
-                .math_generation
-                .set(self.imp().math_generation.get().wrapping_add(1));
+            self.imp().math_generation.fetch_add(1, Ordering::Relaxed);
             self.queue_resize();
             self.queue_draw();
             self.notify("zoom");
@@ -602,9 +605,7 @@ impl PageCanvas {
         self.imp().math_pending.borrow_mut().clear();
         self.imp().math_errors.borrow_mut().clear();
         self.imp().math_texture_bytes.set(0);
-        self.imp()
-            .math_generation
-            .set(self.imp().math_generation.get().wrapping_add(1));
+        self.imp().math_generation.fetch_add(1, Ordering::Relaxed);
         self.queue_resize();
         self.queue_draw();
     }
@@ -639,8 +640,7 @@ impl PageCanvas {
         imp.math_pending.borrow_mut().clear();
         imp.math_errors.borrow_mut().clear();
         imp.math_texture_bytes.set(0);
-        imp.math_generation
-            .set(imp.math_generation.get().wrapping_add(1));
+        imp.math_generation.fetch_add(1, Ordering::Relaxed);
         self.queue_resize();
         self.queue_draw();
     }
@@ -1639,9 +1639,10 @@ impl PageCanvas {
             return;
         };
         imp.pending.borrow_mut().insert(id.clone());
-        let generation = imp.texture_generation.get();
+        let token = Generation::new(&imp.texture_generation);
+        let generation = token.value();
         let weak: glib::SendWeakRef<Self> = self.downgrade().into();
-        image_cache::spawn_decode(resources, id, move |id, decoded| {
+        image_cache::spawn_decode(resources, id, token, move |id, decoded| {
             glib::MainContext::default().invoke(move || {
                 if let Some(canvas) = weak.upgrade() {
                     canvas.finish_texture(generation, id, decoded);
@@ -1685,8 +1686,9 @@ impl PageCanvas {
         imp.math_pending.borrow_mut().insert(key.clone());
         let weak: glib::SendWeakRef<Self> = self.downgrade().into();
         let backend = imp.math_backend.borrow().clone();
-        let generation = imp.math_generation.get();
-        math_cache::spawn_render(backend, key, expression, move |key, rendered| {
+        let token = Generation::new(&imp.math_generation);
+        let generation = token.value();
+        math_cache::spawn_render(backend, key, expression, token, move |key, rendered| {
             glib::MainContext::default().invoke(move || {
                 if let Some(canvas) = weak.upgrade() {
                     canvas.finish_math(generation, key, rendered);
@@ -1704,7 +1706,7 @@ impl PageCanvas {
         const MAX_MATH_TEXTURE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
         let imp = self.imp();
-        if generation != imp.math_generation.get() {
+        if generation != imp.math_generation.load(Ordering::Relaxed) {
             return;
         }
         imp.math_pending.borrow_mut().remove(&key);
@@ -1771,7 +1773,7 @@ impl PageCanvas {
         decoded: Result<DecodedImage, ImageDecodeFailure>,
     ) {
         let imp = self.imp();
-        if generation != imp.texture_generation.get() {
+        if generation != imp.texture_generation.load(Ordering::Relaxed) {
             return;
         }
         imp.pending.borrow_mut().remove(&id);

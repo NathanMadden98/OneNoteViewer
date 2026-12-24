@@ -78,12 +78,15 @@ pub(crate) fn texture(decoded: DecodedImage) -> (ResourceId, gdk::Texture, usize
     (decoded.id, texture, size)
 }
 
+/// Decode on the shared image pool. The job, and its callback, are skipped
+/// if `generation` is stale by the time a worker reaches it.
 pub(crate) fn spawn_decode(
     resources: Arc<ResourceStore>,
     id: ResourceId,
+    generation: crate::worker_pool::Generation,
     callback: impl FnOnce(ResourceId, Result<DecodedImage, ImageDecodeFailure>) + Send + 'static,
 ) {
-    std::thread::spawn(move || {
+    crate::worker_pool::images().execute(generation, move || {
         let decoded = decode(&resources, &id);
         callback(id, decoded);
     });

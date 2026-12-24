@@ -441,13 +441,16 @@ fn positive_ceil(value: f64, maximum: u32) -> Result<u32, String> {
         .min(maximum))
 }
 
+/// Render on the shared math pool. The job, and its callback, are skipped if
+/// `generation` is stale by the time a worker reaches it.
 pub(crate) fn spawn_render(
     backend: Arc<dyn MathLayoutBackend>,
     key: MathKey,
     expression: MathExpression,
+    generation: crate::worker_pool::Generation,
     callback: impl FnOnce(MathKey, Result<MathRaster, String>) + Send + 'static,
 ) {
-    std::thread::spawn(move || {
+    crate::worker_pool::math().execute(generation, move || {
         let result = backend.render(key.request(&expression));
         callback(key, result);
     });
