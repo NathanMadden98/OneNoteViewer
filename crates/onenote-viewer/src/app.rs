@@ -1635,12 +1635,11 @@ impl Viewer {
         });
     }
 
+    /// Re-apply the "System" theme whenever the desktop preference changes,
+    /// whether it arrives from the desktop portal or from GTK settings.
     fn connect_system_theme(self: &Rc<Self>) {
-        let Some(settings) = gtk::Settings::default() else {
-            return;
-        };
         let weak = Rc::downgrade(self);
-        settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
+        crate::system_theme::watch(move || {
             let Some(viewer) = weak.upgrade() else {
                 return;
             };
@@ -5059,14 +5058,17 @@ enum EffectiveTheme {
     Dark,
 }
 
+/// Resolve the saved theme setting to the theme actually drawn.
+///
+/// Light and Dark are explicit. System asks `system_theme`, which follows the
+/// desktop's dark-mode preference through the XDG portal and falls back to GTK
+/// hints where no portal is available.
 fn effective_theme(preference: ThemePreference) -> EffectiveTheme {
     match preference {
         ThemePreference::Light => EffectiveTheme::Light,
         ThemePreference::Dark => EffectiveTheme::Dark,
         ThemePreference::System => {
-            if gtk::Settings::default()
-                .is_some_and(|settings| settings.is_gtk_application_prefer_dark_theme())
-            {
+            if crate::system_theme::prefers_dark() {
                 EffectiveTheme::Dark
             } else {
                 EffectiveTheme::Light
@@ -5618,6 +5620,9 @@ fn install_resources(theme: ThemePreference) -> gtk::CssProvider {
     let display = gdk_display();
     gtk::IconTheme::for_display(&display).add_resource_path("/io/github/emsi/OneNoteViewer/icons");
     gtk::Window::set_default_icon_name(APP_ICON_NAME);
+    // Read the desktop preference before the first stylesheet is built so a
+    // dark desktop never shows a light first frame.
+    crate::system_theme::init();
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&theme_css(effective_theme(theme)));
     gtk::style_context_add_provider_for_display(

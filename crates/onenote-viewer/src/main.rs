@@ -10,6 +10,7 @@ mod navigation;
 mod navigation_history;
 mod navigation_state;
 mod settings;
+mod system_theme;
 #[cfg(test)]
 mod test_support;
 mod worker;
