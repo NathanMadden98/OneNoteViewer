@@ -105,6 +105,34 @@ impl PageView {
         self.canvas.default_text_color()
     }
 
+    /// Whether a non-empty text range is selected on the page.
+    pub fn has_selection(&self) -> bool {
+        self.canvas.has_selection()
+    }
+
+    /// Selected page text as clean plain Unicode in reading order.
+    pub fn selected_text(&self) -> Option<String> {
+        self.canvas.selected_text()
+    }
+
+    /// Select all page text in deterministic reading order.
+    pub fn select_all(&self) {
+        self.canvas.select_all();
+    }
+
+    /// Remove the current page text selection.
+    pub fn clear_selection(&self) {
+        self.canvas.clear_selection();
+    }
+
+    /// Call `callback` whenever the page text selection changes.
+    pub fn connect_selection_changed(
+        &self,
+        callback: impl Fn() + 'static,
+    ) -> glib::SignalHandlerId {
+        self.canvas.connect_selection_changed(move |_| callback())
+    }
+
     /// Find occurrences using the renderer's displayed text and resolved geometry.
     pub fn find(&self, query: &str, options: FindOptions, limit: usize) -> Vec<FindMatch> {
         self.canvas.find(query, options, limit)

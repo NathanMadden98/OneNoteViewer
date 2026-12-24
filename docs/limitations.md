@@ -10,11 +10,12 @@ of truth for their status.
 - **Hand-drawn ink:** stored handwriting-recognition text can be searchable, but
   ink strokes are not rendered yet
   ([issue #6](https://github.com/emsi/OneNoteViewer/issues/6)).
-- **Freeform text selection:** page titles, dates, and notebook paths can be
-  copied, but text on the freeform page canvas cannot yet be selected or copied
-  ([issue #8](https://github.com/emsi/OneNoteViewer/issues/8)).
 
 ## Product Boundaries
+
+- Page text selection copies plain Unicode text only. Images, link targets,
+  attachment names, and rich multi-object clipboard formats are not copied, and
+  hand-drawn ink cannot be selected.
 
 - OneNote Viewer opens local notebook data. It does not synchronize with
   OneDrive, edit notebooks, or reproduce live Microsoft 365 collaboration and

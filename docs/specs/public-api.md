@@ -150,6 +150,20 @@ destination selection, persistence, desktop launching, and execution policy.
 This keyboard action support is not a claim that the custom canvas exposes a
 complete virtual accessibility tree.
 
+The renderer owns page text selection state as two anchors, each a text node
+in deterministic reading order plus a UTF-8 offset into that node's displayed
+text. Anchors are independent of zoom and panning, so highlights stay aligned
+as either changes. `PageCanvas` and `PageView` expose `has_selection`,
+`selected_text`, `select_all`, `clear_selection`, and
+`connect_selection_changed`; pointer drag, double-click word selection,
+triple-click paragraph selection, and Shift+click extension are built in.
+`selected_text` returns clean plain Unicode as described in the desktop UI
+specification. The renderer never touches the clipboard or binds keyboard
+shortcuts; hosts decide how copy and select-all are triggered. Drag selection
+auto-scrolls the enclosing `GtkScrolledWindow` when the pointer nears an edge.
+Hosts may parent a `GtkPopover`, such as a context menu, to `PageCanvas`; the
+canvas presents it on allocation and unparents it on dispose.
+
 `PageView` exposes its effective bounded zoom and a change notification that
 covers built-in gestures as well as host-initiated changes. Hosts can therefore
 synchronize controls or persist a preference without duplicating zoom input

@@ -7,6 +7,7 @@ mod find;
 mod image_cache;
 mod math_cache;
 mod resolved_layout;
+mod selection;
 mod text;
 mod view;
 

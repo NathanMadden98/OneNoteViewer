@@ -140,10 +140,11 @@ The detailed milestone sequence and exit gates are in the
   channel, with AppImage also published. Both formats are built for x86-64 and
   ARM64; ARM64 support is experimental/beta pending broader desktop and
   cross-distribution validation.
-- The two remaining 1.0 blockers are hand-drawn ink rendering
-  ([issue #6](https://github.com/emsi/OneNoteViewer/issues/6)) and freeform page
-  text selection/copy
-  ([issue #8](https://github.com/emsi/OneNoteViewer/issues/8)).
+- The remaining 1.0 blocker is hand-drawn ink rendering
+  ([issue #6](https://github.com/emsi/OneNoteViewer/issues/6)). Freeform page
+  text selection and copy
+  ([issue #8](https://github.com/emsi/OneNoteViewer/issues/8)) is implemented
+  against the retained scene.
 - [GitHub issues](https://github.com/emsi/OneNoteViewer/issues) are the source of
   truth for other bugs, compatibility gaps, and planned improvements. The
   [limitations document](limitations.md) records only stable product boundaries.
@@ -151,10 +152,9 @@ The detailed milestone sequence and exit gates are in the
 ### Next Execution Order
 
 1. Render hand-drawn ink from native notebook data.
-2. Add spatial selection and clipboard support to the freeform page canvas.
-3. Run the existing release checks and publish 1.0 when both blockers are
+2. Run the existing release checks and publish 1.0 when the blocker is
    complete.
-4. Prioritize remaining work from the issue tracker according to user impact;
+3. Prioritize remaining work from the issue tracker according to user impact;
    it does not block 1.0 unless explicitly reclassified.
 
 ## Definition of 1.0 Success

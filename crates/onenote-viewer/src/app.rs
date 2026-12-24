@@ -879,6 +879,11 @@ impl Viewer {
         page_find.set_enabled(false);
         let page_find_next_action = gio::SimpleAction::new("find-page-next", None);
         let page_find_previous_action = gio::SimpleAction::new("find-page-previous", None);
+        // Copy starts disabled and follows the canvas selection-changed signal,
+        // so the menu item is greyed out whenever there is nothing to copy.
+        let copy_page_selection = gio::SimpleAction::new("copy-page-selection", None);
+        copy_page_selection.set_enabled(false);
+        let select_all_page = gio::SimpleAction::new("select-all-page", None);
         let close_source = icon_button("onenote-close-symbolic", "Close selected notebook");
         let spinner = gtk::Spinner::new();
         spinner.set_tooltip_text(Some("Background activity"));
@@ -914,6 +919,20 @@ impl Viewer {
         navigation_menu.append(Some("Forward"), Some("win.history-forward"));
         navigation_menu.append(Some("Find in Page"), Some("win.find-page"));
         application_menu.append_section(None, &navigation_menu);
+        // The menu entries make copy and select-all discoverable; the accel
+        // attribute only labels them, the real shortcuts live on the canvas.
+        let edit_menu = gio::Menu::new();
+        edit_menu.append_item(&menu_item_with_accel(
+            "Copy",
+            "win.copy-page-selection",
+            "<Primary>c",
+        ));
+        edit_menu.append_item(&menu_item_with_accel(
+            "Select All in Page",
+            "win.select-all-page",
+            "<Primary>a",
+        ));
+        application_menu.append_section(None, &edit_menu);
         let preferences_menu = gio::Menu::new();
         preferences_menu.append(Some("Settings"), Some("win.settings"));
         application_menu.append_section(None, &preferences_menu);
@@ -1272,6 +1291,8 @@ impl Viewer {
         viewer.window.add_action(&page_find);
         viewer.window.add_action(&page_find_next_action);
         viewer.window.add_action(&page_find_previous_action);
+        viewer.window.add_action(&copy_page_selection);
+        viewer.window.add_action(&select_all_page);
         application.set_accels_for_action("win.open-file", &["<Primary>o"]);
         application.set_accels_for_action("win.open-folder", &["<Primary><Shift>o"]);
         application.set_accels_for_action("win.import-package", &["<Primary><Shift>i"]);
@@ -1305,6 +1326,7 @@ impl Viewer {
         viewer.connect_operation_activity();
         viewer.connect_zoom(&zoom_out, &zoom_in, &zoom_reset);
         viewer.connect_page_actions();
+        viewer.connect_page_selection(&copy_page_selection, &select_all_page);
         viewer.poll_events();
         viewer
     }
@@ -1685,6 +1707,112 @@ impl Viewer {
                 viewer.handle_page_action(action);
             }
         }));
+    }
+
+    /// Bind clipboard policy to the renderer's selection API.
+    ///
+    /// Ctrl+C and Ctrl+A are scoped to the page canvas so text entries such as
+    /// search keep their own copy and select-all behavior.
+    fn connect_page_selection(
+        self: &Rc<Self>,
+        copy: &gio::SimpleAction,
+        select_all: &gio::SimpleAction,
+    ) {
+        let weak = Rc::downgrade(self);
+        copy.connect_activate(move |_, _| {
+            if let Some(viewer) = weak.upgrade() {
+                viewer.copy_page_selection();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        select_all.connect_activate(move |_, _| {
+            if let Some(viewer) = weak.upgrade() {
+                viewer.page_view.select_all();
+                viewer.page_view.canvas().grab_focus();
+            }
+        });
+        let copy_action = copy.clone();
+        let pending_primary: Rc<Cell<Option<glib::SourceId>>> = Rc::default();
+        self.page_view.connect_selection_changed({
+            let canvas = self.page_view.canvas().clone();
+            move || {
+                let has_selection = canvas.has_selection();
+                copy_action.set_enabled(has_selection);
+                // Linux desktops paste the primary selection on middle-click
+                // in other applications. Publishing each new selection there
+                // matches GTK text widgets. Clearing the page selection leaves
+                // the last primary text in place, as X11 convention expects.
+                //
+                // A drag changes the selection on every motion event, and each
+                // publish rebuilds the selected text and takes clipboard
+                // ownership. Publishing once the selection has been still for
+                // a moment does that work once per selection instead.
+                if let Some(source) = pending_primary.take() {
+                    source.remove();
+                }
+                if has_selection {
+                    let canvas = canvas.clone();
+                    let pending = Rc::clone(&pending_primary);
+                    pending_primary.set(Some(glib::timeout_add_local_once(
+                        PRIMARY_SELECTION_DELAY,
+                        move || {
+                            // The source has fired, so it must not be removed later.
+                            pending.set(None);
+                            if let Some(text) = canvas.selected_text() {
+                                canvas.primary_clipboard().set_text(&text);
+                            }
+                        },
+                    )));
+                }
+            }
+        });
+        self.connect_page_context_menu();
+        // A canvas-local controller only fires while the page has focus.
+        // Application-wide accels would steal Ctrl+C/Ctrl+A from text entries.
+        let shortcuts = gtk::ShortcutController::new();
+        for (trigger, action) in [
+            ("<Primary>c", "win.copy-page-selection"),
+            ("<Primary>a", "win.select-all-page"),
+        ] {
+            shortcuts.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string(trigger),
+                Some(gtk::NamedAction::new(action)),
+            ));
+        }
+        self.page_view.canvas().add_controller(shortcuts);
+    }
+
+    /// Right-click menu with Copy and Select All in Page.
+    ///
+    /// The popover is parented to the page canvas, which presents it after
+    /// each allocation, and it reuses the window actions so the menu, the
+    /// application menu, and the keyboard shortcuts share one enable state.
+    /// Right-clicking does not change the selection, so a selection made with
+    /// the left button can be copied from the menu.
+    fn connect_page_context_menu(self: &Rc<Self>) {
+        let menu = gio::Menu::new();
+        menu.append(Some("Copy"), Some("win.copy-page-selection"));
+        menu.append(Some("Select All in Page"), Some("win.select-all-page"));
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_has_arrow(false);
+        popover.set_halign(gtk::Align::Start);
+        let canvas = self.page_view.canvas();
+        popover.set_parent(canvas);
+        let secondary = gtk::GestureClick::new();
+        secondary.set_button(gtk::gdk::BUTTON_SECONDARY);
+        secondary.connect_pressed(move |gesture, _, x, y| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(pixel(x), pixel(y), 1, 1)));
+            popover.popup();
+        });
+        canvas.add_controller(secondary);
+    }
+
+    /// Put the selected page text on the desktop clipboard.
+    fn copy_page_selection(&self) {
+        if let Some(text) = self.page_view.selected_text() {
+            self.window.clipboard().set_text(&text);
+        }
     }
 
     fn handle_page_action(self: &Rc<Self>, action: HitAction) {
@@ -5502,6 +5630,30 @@ fn install_resources(theme: ThemePreference) -> gtk::CssProvider {
 
 fn gdk_display() -> gtk::gdk::Display {
     gtk::gdk::Display::default().expect("GTK display")
+}
+
+/// Quiet period before a changed page selection becomes the primary selection.
+/// Short enough to be ready before a user can reach another window to paste.
+const PRIMARY_SELECTION_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Round a widget coordinate to the nearest whole pixel for popover placement.
+fn pixel(value: f64) -> i32 {
+    let rounded = value.round();
+    if rounded.is_nan() {
+        0
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+        }
+    }
+}
+
+/// Menu item that displays a shortcut label without registering an app accel.
+fn menu_item_with_accel(label: &str, action: &str, accel: &str) -> gio::MenuItem {
+    let item = gio::MenuItem::new(Some(label), Some(action));
+    item.set_attribute_value("accel", Some(&accel.to_variant()));
+    item
 }
 
 #[cfg(test)]

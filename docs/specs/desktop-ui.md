@@ -152,6 +152,41 @@ The page date may remain display-only. Selection inside the freeform page
 canvas is a separate renderer capability and is not implemented through these
 header labels.
 
+## Page Text Selection
+
+Freeform page text is selected on the retained canvas, not by replacing
+paragraphs with text widgets, so layout, stacking, zoom, math, and embedded
+objects are unchanged. A primary-button drag selects from the press point to
+the pointer; between paragraphs the drag follows the nearest text node.
+Double-click selects one Unicode word (UAX #29), triple-click selects the
+paragraph, Shift+click extends from the existing anchor, and Escape or a
+click on empty canvas clears the selection. While a selection drag is within
+24 pixels of a viewport edge, or past it, the page scrolls in that direction
+and the selection keeps extending, faster the further the pointer is pushed;
+holding the pointer still continues scrolling until the page end or release.
+Where freeform text nodes overlap,
+the highest visible node receives the press. A drag never activates the link
+under the press point; a click without a drag still does.
+
+The viewer owns clipboard policy. `Ctrl+C` and `Ctrl+A` are bound to the page
+canvas only, so search entries keep their own copy and select-all behavior.
+The application menu offers the same **Copy** and **Select All in Page**
+commands; **Copy** is enabled only while a selection exists. A right-click on
+the page opens a context menu with the same two commands without changing the
+selection. Each new selection is also published as the desktop primary
+selection, so middle-click pastes it in other applications; clearing the page
+selection leaves the last primary text in place. Middle-button drag on the page
+continues to pan.
+
+Copied text is plain Unicode in reading order: text nodes are grouped by their
+top-level container, containers are ordered top-to-bottom and then
+left-to-right by authored position, and paragraphs keep their authored order
+inside a container and are separated by line breaks. Hidden runs and private
+OneNote control markers are omitted, rendered list markers are included,
+equations use their linear Unicode text, and hyperlinks contribute their
+display text. Selection highlights are translucent so text stays readable,
+and use a brighter fill when the host text color indicates a dark theme.
+
 ## Link Interaction
 
 Explicit OneNote hyperlinks are always underlined. The persisted **Detect
@@ -171,8 +206,8 @@ across all currently open notebooks, preferring the active source; unresolved
 targets produce a selectable diagnostic. The renderer emits inert actions and
 does not own any of these application policies.
 
-Pointer activation does not satisfy keyboard access or general document text
-selection. Those remain separate accessibility and selection work.
+Pointer activation does not satisfy keyboard access, which remains separate
+accessibility work.
 
 ## Selectable Diagnostics
 

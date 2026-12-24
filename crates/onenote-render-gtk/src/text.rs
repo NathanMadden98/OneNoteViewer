@@ -1,9 +1,12 @@
 use crate::math_cache::{MathKey, MathSize};
+use crate::selection::{self, floor_boundary};
 use crate::FindTextRange;
 use gtk::pango;
 use num_traits::ToPrimitive;
 use onenote_core::{MathSpan, TextAlignment, TextBlock, TextStyle};
 use std::borrow::Cow;
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 const REPLACEMENT_CHARACTER: char = '\u{fffd}';
 
@@ -49,6 +52,42 @@ impl TextLayout {
             .iter()
             .find(|link| index >= link.start && index < link.end)
             .map(|link| link.target.as_str())
+    }
+
+    /// Caret byte offset nearest to a point in layout coordinates.
+    ///
+    /// Pango reports the grapheme under the point and whether the point is on
+    /// its trailing edge; a trailing hit places the caret after that grapheme.
+    pub(crate) fn cursor_byte_at(&self, x: f32, y: f32) -> usize {
+        let (_, index, trailing) = self
+            .layout
+            .xy_to_index(to_pango_units(x), to_pango_units(y));
+        let text = self.layout.text();
+        let start = floor_boundary(&text, usize::try_from(index).unwrap_or(0));
+        let trailing = usize::try_from(trailing).unwrap_or(0);
+        text[start..]
+            .char_indices()
+            .nth(trailing)
+            .map_or(text.len(), |(offset, _)| start + offset)
+    }
+
+    /// Byte range of the Unicode word containing `byte`, for double-click.
+    pub(crate) fn word_range(&self, byte: usize) -> Range<usize> {
+        word_range(self.layout.text().as_str(), byte)
+    }
+
+    /// Clean plain text for a displayed byte range, as copied to the clipboard.
+    ///
+    /// The layout's displayed string already omits hidden runs and includes
+    /// list markers; this swaps each shaped equation's placeholder for its
+    /// linear text so copied math stays readable.
+    pub(crate) fn plain_text(&self, range: Range<usize>) -> String {
+        let math = self
+            .math
+            .iter()
+            .map(|math| (math.start, math.fallback.as_str()))
+            .collect::<Vec<_>>();
+        selection::clean_text(&self.layout.text(), range, &math)
     }
 
     pub(crate) fn match_rectangles(&self, range: FindTextRange) -> Vec<onenote_core::Rect> {
@@ -102,6 +141,8 @@ struct SourceOffset {
 
 pub(crate) struct MathPlacement {
     pub(crate) key: MathKey,
+    /// Byte offset of the U+FFFC placeholder in the displayed text.
+    pub(crate) start: usize,
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) width: f32,
@@ -177,6 +218,7 @@ pub(crate) fn layout_with_math(
             let position = layout.index_to_pos(i32::try_from(shape.start).unwrap_or(i32::MAX));
             MathPlacement {
                 key: shape.key,
+                start: usize::try_from(shape.start).unwrap_or(usize::MAX),
                 x: from_pango_units(position.x()),
                 y: from_pango_units(position.y()),
                 width: shape.size.width,
@@ -190,6 +232,26 @@ pub(crate) fn layout_with_math(
         math,
         links,
     }
+}
+
+/// Byte range of the UAX #29 word segment containing `byte`.
+///
+/// `unicode-segmentation` supplies the boundaries because pango-rs does not
+/// expose Pango's log attributes and this crate forbids unsafe FFI.
+///
+/// Whitespace and punctuation form their own segments, so double-clicking
+/// between words selects the separator rather than a neighboring word.
+fn word_range(text: &str, byte: usize) -> Range<usize> {
+    let byte = floor_boundary(text, byte);
+    text.split_word_bound_indices()
+        .map(|(start, segment)| start..start + segment.len())
+        .find(|range| range.contains(&byte))
+        .or_else(|| {
+            text.split_word_bound_indices()
+                .next_back()
+                .map(|(start, segment)| start..start + segment.len())
+        })
+        .unwrap_or(0..0)
 }
 
 fn math_shape_rectangle(size: MathSize) -> pango::Rectangle {
@@ -471,10 +533,13 @@ fn from_pango_units(value: i32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_segments, glib_text, layout, layout_with_math, math_shape_rectangle};
-    use crate::math_cache::MathSize;
+    use super::{
+        display_segments, glib_text, layout, layout_with_math, math_shape_rectangle, word_range,
+    };
+    use crate::math_cache::{MathKey, MathSize};
     use onenote_core::{
-        OneNoteLoader, TextAlignment, TextBlock, TextLink, TextLinkOrigin, TextRun, TextStyle,
+        Color, MathExpression, MathNode, MathSpan, OneNoteLoader, TextAlignment, TextBlock,
+        TextLink, TextLinkOrigin, TextRun, TextStyle,
     };
     use onenote_render::{SceneBuilder, ScenePrimitive};
     use std::path::PathBuf;
@@ -568,6 +633,139 @@ mod tests {
         assert_eq!(text_layout.layout.text(), "1. Go");
         assert_eq!(text_layout.link_for_index(3), Some("https://example.test"));
         assert_eq!(text_layout.link_for_index(2), None);
+    }
+
+    #[test]
+    fn word_ranges_follow_unicode_word_boundaries() {
+        let text = "Zürich 東京 can't 😀!";
+        let range = |needle: &str| {
+            let start = text.find(needle).unwrap();
+            start..start + needle.len()
+        };
+        assert_eq!(word_range(text, 2), range("Zürich"));
+        assert_eq!(word_range(text, range("東").start), range("東"));
+        assert_eq!(word_range(text, range("can't").start + 4), range("can't"));
+        assert_eq!(
+            word_range(text, range("Zürich").end),
+            range(" ").start..range(" ").end
+        );
+        // An offset inside a multibyte character snaps to its start.
+        assert_eq!(word_range(text, range("ü").start + 1), range("Zürich"));
+        assert_eq!(word_range(text, text.len()), range("!"));
+        assert_eq!(word_range("", 0), 0..0);
+    }
+
+    #[test]
+    fn copy_text_omits_hidden_runs_and_keeps_list_markers_and_link_text() {
+        let marker = "\u{fddf}HYPERLINK \"https://example.test\"";
+        let marker_end = u32::try_from(marker.encode_utf16().count()).unwrap();
+        let block = TextBlock {
+            text: format!("{marker}Go now"),
+            base_style: TextStyle::default(),
+            runs: vec![
+                TextRun {
+                    start_utf16: 0,
+                    end_utf16: marker_end,
+                    style: TextStyle {
+                        hidden: true,
+                        hyperlink: true,
+                        ..TextStyle::default()
+                    },
+                },
+                TextRun {
+                    start_utf16: marker_end,
+                    end_utf16: marker_end + 6,
+                    style: TextStyle::default(),
+                },
+            ],
+            math: Vec::new(),
+            links: vec![TextLink {
+                start_utf16: marker_end,
+                end_utf16: marker_end + 2,
+                target: "https://example.test".to_owned(),
+                origin: TextLinkOrigin::OneNote,
+            }],
+            alignment: TextAlignment::Left,
+            space_before: 0.0,
+            space_after: 0.0,
+            line_spacing: None,
+        };
+        let text_layout = layout_with_math(
+            &gtk::pango::Context::new(),
+            &block,
+            Some("2."),
+            200.0,
+            |_, _| None,
+        );
+        let length = text_layout.layout.text().len();
+        assert_eq!(text_layout.plain_text(0..length), "2. Go now");
+        assert_eq!(text_layout.plain_text(3..5), "Go");
+    }
+
+    #[test]
+    fn copy_text_uses_linear_math_for_shaped_and_unshaped_equations() {
+        let expression = MathExpression {
+            nodes: vec![MathNode::Fraction {
+                small: false,
+                numerator: MathExpression {
+                    nodes: vec![MathNode::Text {
+                        value: "1".to_owned(),
+                    }],
+                },
+                denominator: MathExpression {
+                    nodes: vec![MathNode::Text {
+                        value: "2".to_owned(),
+                    }],
+                },
+            }],
+        };
+        let span = MathSpan {
+            start_utf16: 2,
+            end_utf16: 5,
+            expression: Some(expression),
+            fallback_text: "1/2".to_owned(),
+            display: false,
+            diagnostic: None,
+        };
+        let linear = span.visible_text();
+        assert!(!linear.is_empty());
+        let block = TextBlock {
+            text: "é 1/2 ok".to_owned(),
+            base_style: TextStyle::default(),
+            runs: Vec::new(),
+            math: vec![span],
+            links: Vec::new(),
+            alignment: TextAlignment::Left,
+            space_before: 0.0,
+            space_after: 0.0,
+            line_spacing: None,
+        };
+        let context = gtk::pango::Context::new();
+        let size = MathSize {
+            width: 12.0,
+            height: 14.0,
+            baseline: 10.0,
+        };
+        let color = Color {
+            red: 0,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        };
+        let shaped = layout_with_math(&context, &block, Some("•"), 200.0, |span, style| {
+            MathKey::new(span, style, color, 1.0).map(|key| (key, size))
+        });
+        assert_eq!(shaped.math.len(), 1);
+        let display = shaped.layout.text();
+        assert_eq!(display.as_str(), "• é \u{fffc} ok");
+        assert_eq!(shaped.math[0].start, display.find('\u{fffc}').unwrap());
+        assert_eq!(
+            shaped.plain_text(0..display.len()),
+            format!("• é {linear} ok")
+        );
+        let unshaped = layout_with_math(&context, &block, None, 200.0, |_, _| None);
+        let length = unshaped.layout.text().len();
+        assert_eq!(unshaped.plain_text(0..length), format!("é {linear} ok"));
     }
 
     #[test]

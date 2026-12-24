@@ -49,6 +49,11 @@ updates, removal, and the AppImage alternative.
 - Keeps multiple notebooks open in one workspace with nested section groups,
   collapsible navigation, scoped search, complete result paths, and indexing of
   page titles and stored content.
+- Selects freeform page text by dragging, double-click (word), triple-click
+  (paragraph), Shift+click, and `Ctrl+A`, auto-scrolling when a drag reaches
+  the window edge, and copies it with `Ctrl+C` or the right-click menu as clean
+  plain Unicode in reading order without changing the page layout. Selected
+  text is also offered for middle-click paste in other applications.
 - Finds text within the current page with wrapping navigation, match counts,
   highlighting, and case, whole-word, and diacritic options.
 - Searches OneNote's stored image alternative and recognition text.
@@ -112,12 +117,9 @@ import does not depend on a separately installed host tool.
 
 ## Current Limitations
 
-Two missing capabilities currently prevent a 1.0 release:
-
-- rendering hand-drawn ink strokes
-  ([issue #6](https://github.com/emsi/OneNoteViewer/issues/6));
-- selecting and copying text from the freeform page body
-  ([issue #8](https://github.com/emsi/OneNoteViewer/issues/8)).
+One missing capability currently prevents a 1.0 release: rendering
+hand-drawn ink strokes
+([issue #6](https://github.com/emsi/OneNoteViewer/issues/6)).
 
 See [known limitations](docs/limitations.md) for stable product boundaries.
 Current bugs, compatibility gaps, and planned improvements are tracked in
@@ -154,9 +156,9 @@ working today.
 
 Compatibility is exercised with private notebooks created across OneNote 2010
 through modern Microsoft 365 and OneNote for the web. Those notebooks are not
-committed to the repository. The remaining 1.0 blockers are hand-drawn ink
-rendering and freeform page text selection/copy; other current work is tracked
-in [GitHub issues](https://github.com/emsi/OneNoteViewer/issues).
+committed to the repository. The remaining 1.0 blocker is hand-drawn ink
+rendering; other current work is tracked in
+[GitHub issues](https://github.com/emsi/OneNoteViewer/issues).
 
 ## Repository Shape
 

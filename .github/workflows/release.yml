@@ -54,6 +54,30 @@ jobs:
               attachment_ --locked --offline
           GTK_A11Y=none \
             GSK_RENDERER=cairo \
+            xvfb-run -a cargo test -p onenote-render-gtk \
+              text_selection_drag_copies_unicode_in_reading_order_across_zoom --locked --offline
+          GTK_A11Y=none \
+            GSK_RENDERER=cairo \
+            xvfb-run -a cargo test -p onenote-render-gtk \
+              text_selection_word_paragraph_shift_and_select_all --locked --offline
+          GTK_A11Y=none \
+            GSK_RENDERER=cairo \
+            xvfb-run -a cargo test -p onenote-render-gtk \
+              text_selection_prefers_highest_overlapping_node --locked --offline
+          GTK_A11Y=none \
+            GSK_RENDERER=cairo \
+            xvfb-run -a cargo test -p onenote-render-gtk \
+              text_selection_autoscroll_scrolls_and_extends_the_drag --locked --offline
+          GTK_A11Y=none \
+            GSK_RENDERER=cairo \
+            xvfb-run -a cargo test -p onenote-render-gtk \
+              text_selection_canvas_hosts_and_releases_a_context_popover --locked --offline
+          GTK_A11Y=none \
+            GSK_RENDERER=cairo \
+            xvfb-run -a cargo test -p onenote-render-gtk \
+              text_selection_highlight_skips_paragraphs_outside_the_viewport --locked --offline
+          GTK_A11Y=none \
+            GSK_RENDERER=cairo \
             xvfb-run -a cargo test -p onenote-viewer --locked --offline
           ./scripts/package-native-release.sh
 

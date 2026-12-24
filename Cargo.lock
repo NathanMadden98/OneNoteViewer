@@ -1775,6 +1775,7 @@ dependencies = [
  "typst-assets",
  "typst-render",
  "unicode-normalization",
+ "unicode-segmentation",
 ]
 
 [[package]]

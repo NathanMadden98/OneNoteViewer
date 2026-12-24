@@ -20,6 +20,7 @@ typst-as-lib.workspace = true
 typst-assets.workspace = true
 typst-render.workspace = true
 unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
